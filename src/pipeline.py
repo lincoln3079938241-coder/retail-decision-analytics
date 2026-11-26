@@ -15,7 +15,7 @@ import numpy as np
 import pandas as pd
 from sklearn.cluster import KMeans
 from sklearn.compose import ColumnTransformer
-from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
+from sklearn.ensemble import RandomForestClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
@@ -23,8 +23,6 @@ from sklearn.metrics import (
     average_precision_score,
     brier_score_loss,
     f1_score,
-    mean_absolute_error,
-    mean_squared_error,
     precision_score,
     recall_score,
     roc_auc_score,
@@ -35,6 +33,11 @@ from sklearn.metrics import (
 from sklearn.model_selection import GroupShuffleSplit
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
+
+if __package__:
+    from .weekly_forecast import FORECAST_HORIZON, rolling_weekly_forecasts
+else:
+    from weekly_forecast import FORECAST_HORIZON, rolling_weekly_forecasts
 
 
 COLORS = ["#1B4332", "#2D6A4F", "#40916C", "#74C69D", "#D8F3DC", "#F4A261"]
@@ -552,67 +555,30 @@ def association_rules(trans: pd.DataFrame, results: Path, figures: Path) -> pd.D
     return rules
 
 
-def make_lag_features(values: list[float], week: int) -> list[float]:
-    def lag(n: int) -> float:
-        return values[-n] if len(values) >= n else values[0]
-    return [
-        lag(1), lag(2), lag(4), lag(8), lag(12),
-        float(np.mean(values[-4:])), float(np.mean(values[-8:])),
-        np.sin(2 * np.pi * week / 52), np.cos(2 * np.pi * week / 52),
-    ]
-
-
 def forecast_weekly_sales(trans: pd.DataFrame, results: Path, figures: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
-    valid = trans[(trans["quantity"] > 0) & (trans["sales_value"] > 0) & trans["commodity_desc"].notna()].copy()
-    top_commodities = valid.groupby("commodity_desc")["sales_value"].sum().nlargest(5).index.tolist()
-    weekly = valid[valid["commodity_desc"].isin(top_commodities)].groupby(["commodity_desc", "week_no"], as_index=False)["sales_value"].sum()
-    min_week, max_week = int(valid["week_no"].min()), int(valid["week_no"].max())
-    test_weeks = 8
-    metrics, predictions = [], []
-    for commodity in top_commodities:
-        series = weekly[weekly["commodity_desc"] == commodity].set_index("week_no")["sales_value"].reindex(range(min_week, max_week + 1), fill_value=0.0)
-        values = series.to_numpy(float)
-        train, test = values[:-test_weeks], values[-test_weeks:]
-        test_week_numbers = series.index.to_numpy()[-test_weeks:]
-        seasonal = values[-test_weeks - 52 : -52] if len(values) >= test_weeks + 52 else np.repeat(train[-1], test_weeks)
-        moving = np.repeat(np.mean(train[-4:]), test_weeks)
+    rolling_metrics, rolling_predictions, selections = rolling_weekly_forecasts(trans)
+    selections.to_csv(results / "rolling_forecast_origins.csv", index=False)
+    rolling_predictions.to_csv(results / "rolling_forecast_predictions.csv", index=False)
 
-        train_X, train_y = [], []
-        history = train.tolist()
-        for idx in range(12, len(train)):
-            hist = train[:idx].tolist()
-            train_X.append(make_lag_features(hist, int(series.index[idx])))
-            train_y.append(train[idx])
-        rf = RandomForestRegressor(n_estimators=400, min_samples_leaf=2, random_state=RANDOM_STATE, n_jobs=-1)
-        rf.fit(np.asarray(train_X), np.asarray(train_y))
-        recursive = history.copy()
-        rf_pred = []
-        for week in test_week_numbers:
-            pred = max(0.0, float(rf.predict([make_lag_features(recursive, int(week))])[0]))
-            rf_pred.append(pred)
-            recursive.append(pred)
+    by_origin = rolling_metrics.groupby(["origin_week", "model"], as_index=False).agg(
+        abs_error_sum=("abs_error_sum", "sum"), actual_sum=("actual_sum", "sum"),
+    )
+    by_origin["wape_pct"] = by_origin["abs_error_sum"] / by_origin["actual_sum"].replace(0, np.nan) * 100
+    by_origin.to_csv(results / "rolling_forecast_metrics.csv", index=False)
+    by_origin.groupby("model")["wape_pct"].agg(["count", "min", "median", "max"]).rename(columns={
+        "count": "valid_windows", "min": "min_wape_pct", "median": "median_wape_pct", "max": "max_wape_pct",
+    }).to_csv(results / "rolling_forecast_summary.csv")
 
-        model_preds = {"Seasonal Naive": np.asarray(seasonal), "Moving Average (4 weeks)": moving, "Random Forest": np.asarray(rf_pred)}
-        for name, pred in model_preds.items():
-            abs_error = np.abs(test - pred)
-            metrics.append({
-                "commodity": commodity,
-                "model": name,
-                "mae": float(mean_absolute_error(test, pred)),
-                "rmse": float(np.sqrt(mean_squared_error(test, pred))),
-                "wape_pct": float(abs_error.sum() / np.abs(test).sum() * 100) if np.abs(test).sum() else np.nan,
-                "abs_error_sum": float(abs_error.sum()),
-                "actual_sum": float(np.abs(test).sum()),
-            })
-            for week, actual, predicted in zip(test_week_numbers, test, pred):
-                predictions.append({"commodity": commodity, "week_no": int(week), "model": name, "actual_sales": actual, "predicted_sales": float(predicted)})
-
-    metrics_df = pd.DataFrame(metrics)
-    pred_df = pd.DataFrame(predictions)
+    # Latest-origin tables keep their existing column names for downstream readers.
+    latest = int(selections["origin_week"].max())
+    metrics_df = rolling_metrics.loc[rolling_metrics["origin_week"] == latest].drop(columns="origin_week")
+    pred_df = rolling_predictions.loc[rolling_predictions["origin_week"] == latest].drop(columns="origin_week")
     metrics_df.to_csv(results / "forecast_metrics_by_commodity.csv", index=False)
     pred_df.to_csv(results / "forecast_predictions.csv", index=False)
-    overall = metrics_df.groupby("model", as_index=False).agg(abs_error_sum=("abs_error_sum", "sum"), actual_sum=("actual_sum", "sum"), avg_rmse=("rmse", "mean"))
-    overall["overall_wape_pct"] = overall["abs_error_sum"] / overall["actual_sum"] * 100
+    overall = metrics_df.groupby("model", as_index=False).agg(
+        abs_error_sum=("abs_error_sum", "sum"), actual_sum=("actual_sum", "sum"), avg_rmse=("rmse", "mean"),
+    )
+    overall["overall_wape_pct"] = overall["abs_error_sum"] / overall["actual_sum"].replace(0, np.nan) * 100
     overall = overall.sort_values("overall_wape_pct")
     overall.to_csv(results / "forecast_model_summary.csv", index=False)
 
@@ -621,20 +587,21 @@ def forecast_weekly_sales(trans: pd.DataFrame, results: Path, figures: Path) -> 
     im = ax.imshow(pivot, cmap="YlGn_r", aspect="auto")
     ax.set_xticks(range(len(pivot.columns)), pivot.columns, rotation=25, ha="right")
     ax.set_yticks(range(len(pivot.index)), pivot.index)
-    ax.set_title("Weekly Sales Forecast WAPE by Commodity")
+    ax.set_title("Latest-Origin Forecast WAPE by Commodity")
     fig.colorbar(im, ax=ax, label="WAPE (%)")
     savefig(figures / "06_forecast_wape_heatmap.png")
 
-    winners = metrics_df.sort_values("wape_pct").groupby("commodity", as_index=False).first()
-    best_commodity = str(winners.sort_values("wape_pct").iloc[0]["commodity"])
-    plot_data = pred_df[pred_df["commodity"] == best_commodity]
+    example_commodity = selections.loc[
+        (selections["origin_week"] == latest) & (selections["history_rank"] == 1), "commodity"
+    ].iloc[0]
+    plot_data = pred_df[pred_df["commodity"] == example_commodity]
     fig, ax = plt.subplots(figsize=(9, 4.6))
     actual = plot_data.drop_duplicates("week_no").sort_values("week_no")
     ax.plot(actual["week_no"], actual["actual_sales"], color="#111111", marker="o", linewidth=2.5, label="Actual")
     for color, (name, grp) in zip(COLORS, plot_data.groupby("model")):
         grp = grp.sort_values("week_no")
         ax.plot(grp["week_no"], grp["predicted_sales"], marker="o", label=name, color=color)
-    ax.set(title=f"8-Week Holdout Forecast: {best_commodity}", xlabel="Week", ylabel="Weekly sales value")
+    ax.set(title=f"Latest 8-Week Forecast: {example_commodity}", xlabel="Week", ylabel="Weekly sales value")
     ax.legend(frameon=False)
     savefig(figures / "07_forecast_vs_actual.png")
     return metrics_df, overall
@@ -704,7 +671,9 @@ def main() -> None:
         "forecast": {
             "commodities": int(forecast_metrics["commodity"].nunique()),
             "models": int(forecast_metrics["model"].nunique()),
-            "holdout_weeks": 8,
+            "holdout_weeks": FORECAST_HORIZON,
+            "category_selection": "top five cumulative positive-sales commodities from history at each origin",
+            "rolling_origin_results": "rolling_forecast_metrics.csv",
             "best_overall_model": best_forecast["model"],
             "best_overall_wape_pct": float(best_forecast["overall_wape_pct"]),
         },
@@ -712,7 +681,7 @@ def main() -> None:
             "Campaign redemption is an observed response label, not causal incremental uplift.",
             "Pre-campaign value tiers and segment-category differences are descriptive and do not identify treatment effects.",
             "The four-cluster solution favors actionability over the highest silhouette score.",
-            "Forecasting covers five high-sales commodities and one 8-week holdout window.",
+            "Forecasting covers up to five historically high-sales commodities per origin in this dataset.",
             "Raw course-provided data are not redistributed in this portfolio version.",
         ],
     }

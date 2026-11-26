@@ -3,7 +3,7 @@
 **Business problem:** decide which households to prioritize, how value and category behavior differ, which category pairings to test, and which demand baseline to use.
 **Data:** 2,595,732 line-item transactions, 276,484 baskets, 2,500 anonymous households, 102 weeks.  
 **Method:** grain-checked RFM-style features, scaled K-means diagnostics, household-grouped response modeling, pre-campaign value profiling, segment/category indices, basket rules, and an eight-week forecast benchmark.
-**Result:** **0.826 ROC-AUC** and **3.79× top-decile observed-response lift**; higher pre-campaign value exposures showed **16.65% observed response** versus **7.78%** for the lower tier; Seasonal Naive led forecasting at **9.30% WAPE**.
+**Result:** **0.826 ROC-AUC** and **3.79× top-decile observed-response lift**. Higher pre-campaign value exposures showed **16.65% observed response** versus **7.78%** for the lower tier. Forecasting now uses the rolling-origin protocol below.
 
 ![Campaign response by score decile](figures/03_campaign_decile_lift.png)
 
@@ -80,7 +80,11 @@ The strongest exported department pair was MEAT with SEAFOOD-PCKGD: support **1.
 
 ## Forecast benchmark
 
-Five high-sales commodities, three methods, one chronological eight-week holdout. Seasonal Naive achieved the best aggregate WAPE at **9.30%**, versus Random Forest 12.19% and four-week Moving Average 12.71%. The honest conclusion is that complexity did not earn adoption in this test.
+At each origin, rank commodities by cumulative positive sales through that week, select up to five, then predict the next eight weeks. The latest five non-overlapping evaluation windows are used when at least 52 training weeks are available. Seasonal Naive reuses the corresponding weeks from the previous year. The four-week Moving Average freezes the last observed mean and Random Forest conditions later horizon steps on its own earlier predictions.
+
+Each origin exports its selected commodities and history sales in `rolling_forecast_origins.csv`, its predictions in `rolling_forecast_predictions.csv`, and model-level WAPE in `rolling_forecast_metrics.csv`. The summary reports the minimum, median and maximum WAPE across valid windows. WAPE is undefined when a window has zero actual sales across its selected commodities.
+
+The checked-in **9.30%** WAPE reflects an earlier single-origin result whose commodity ranking included the evaluation period. Obtain the raw data and rerun to populate the updated rolling outputs. A synthetic fixture verifies that even an extreme future sales spike cannot change the historical origin's selection or predictions.
 
 ## Reproduce
 
@@ -90,8 +94,14 @@ python -m venv .venv
 .venv/Scripts/python src/pipeline.py --data-dir "PATH/TO/DUNNHUMBY_CSV" --output-dir .
 ```
 
-Expected input files are listed in `src/pipeline.py`. Raw data are not redistributed; see [DATA_NOTE.md](DATA_NOTE.md). Canonical rerun facts are in `results/headline_metrics.json`.
+Expected input files are listed in `src/pipeline.py`. See [DATA_NOTE.md](DATA_NOTE.md) for source terms. The committed `results/headline_metrics.json` is a snapshot of the earlier rerun.
+
+Run the synthetic rolling forecast regression without raw retail inputs:
+
+```bash
+python -m unittest discover -s tests -p "test_*.py"
+```
 
 ## Limitations
 
-One retailer-like academic dataset; retrospective descriptive clusters; response rather than incrementality; observational value/category differences; one forecast origin; only five forecasted commodities. No deployment, revenue gain, cost saving, or realized customer impact is claimed.
+One retailer-like academic dataset; retrospective descriptive clusters; response rather than incrementality; observational value/category differences; up to five historically high-sales commodities at each forecast origin. No deployment, revenue gain, cost saving, or realized customer impact is claimed.
